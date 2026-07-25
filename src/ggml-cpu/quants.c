@@ -493,19 +493,17 @@ void ggml_vec_dot_tq2_0_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, 
     float sumf = 0.0f;
 
     for (int i = 0; i < nb; ++i) {
-        int32_t sumi = 0;
-
         for (size_t j = 0; j < sizeof(x->qs); j += 32) {
+            int32_t sumi = 0;
             for (size_t l = 0; l < 4; ++l) {
                 for (size_t k = 0; k < 32; ++k) {
                     sumi += y[i].qs[j*4 + l*32 + k] * (((x[i].qs[j + k] >> (l*2)) & 3) - 1);
                 }
             }
+
+            const float d = y[i].d * GGML_CPU_FP16_TO_FP32(x[i].d[j >= 32]);
+            sumf += (float) sumi * d;
         }
-
-        const float d = y[i].d * GGML_CPU_FP16_TO_FP32(x[i].d);
-
-        sumf += (float) sumi * d;
     }
 
     *s = sumf;

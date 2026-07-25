@@ -2308,24 +2308,30 @@ void quantize_row_tq2_0_ref(const float * GGML_RESTRICT x, block_tq2_0 * GGML_RE
     const int64_t nb = k / QK_K;
 
     for (int64_t i = 0; i < nb; i++) {
-        float amax = 0.0f; // absolute max
+        float amax[2] = {0.0f, 0.0f}; // absolute max per 128-weight half
 
-        for (int j = 0; j < QK_K; j++) {
+        for (int j = 0; j < QK_K/2; j++) {
             const float v = x[j];
-            amax = MAX(amax, fabsf(v));
+            amax[0] = MAX(amax[0], fabsf(v));
+        }
+        for (int j = QK_K/2; j < QK_K; j++) {
+            const float v = x[j];
+            amax[1] = MAX(amax[1], fabsf(v));
         }
 
-        const float d = amax;
-        const float id = d ? 1.0f/d : 0.0f;
+        const float d[2] = {amax[0], amax[1]};
+        const float id[2] = {d[0] ? 1.0f/d[0] : 0.0f, d[1] ? 1.0f/d[1] : 0.0f};
 
-        y[i].d = GGML_FP32_TO_FP16(d);
+        y[i].d[0] = GGML_FP32_TO_FP16(d[0]);
+        y[i].d[1] = GGML_FP32_TO_FP16(d[1]);
 
         for (size_t j = 0; j < sizeof(y->qs); j += 32) {
+            const float idj = id[j >= 32];
             for (size_t m = 0; m < 32; ++m) {
                 uint8_t q = 0;
                 for (size_t n = 0; n < 4; ++n) {
                     // -1, 0, 1 -> 0, 1, 2
-                    int xi = lroundf(x[m + n*32] * id) + 1;
+                    int xi = lroundf(x[m + n*32] * idj) + 1;
                     q += (xi & 3) << (2*n);
                 }
                 y[i].qs[j + m] = q;
@@ -2394,9 +2400,8 @@ void dequantize_row_tq2_0(const block_tq2_0 * GGML_RESTRICT x, float * GGML_REST
 
     for (int64_t i = 0; i < nb; ++i) {
 
-        const float d = GGML_FP16_TO_FP32(x[i].d);
-
         for (size_t j = 0; j < sizeof(x->qs); j += 32) {
+            const float d = GGML_FP16_TO_FP32(x[i].d[j >= 32]);
             for (size_t l = 0; l < 4; ++l) {
                 for (size_t m = 0; m < 32; ++m) {
                     int8_t q = (x[i].qs[j + m] >> (l*2)) & 3;
@@ -5426,7 +5431,12 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
             } break;
         case GGML_TYPE_TQ2_0:
             {
-                VALIDATE_ROW_DATA_D_F16_IMPL(block_tq2_0, data, nb);
+                const block_tq2_0 * q = (const block_tq2_0 *) data;
+                for (size_t i = 0; i < nb; ++i) {
+                    if (!validate_fp16(q[i].d[0], i) || !validate_fp16(q[i].d[1], i)) {
+                        return false;
+                    }
+                }
             } break;
         case GGML_TYPE_IQ1_S:
             {

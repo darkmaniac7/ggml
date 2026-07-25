@@ -2,11 +2,18 @@ find_package(OpenCL REQUIRED)
 find_package(Python3 REQUIRED)
 
 set(TARGET_NAME ggml-opencl)
+option(GGML_OPENCL_DLOPEN "Load libOpenCL symbols with a runtime dlopen shim instead of linking libOpenCL" OFF)
 
 ggml_add_backend_library(${TARGET_NAME}
                          ggml-opencl.cpp
                          ../../include/ggml-opencl.h)
-target_link_libraries(${TARGET_NAME} PRIVATE ${OpenCL_LIBRARIES})
+if (GGML_OPENCL_DLOPEN)
+    add_library(tokforge_opencl_loader STATIC tokforge_opencl_loader.c)
+    target_link_libraries(tokforge_opencl_loader PUBLIC dl)
+    target_link_libraries(${TARGET_NAME} PRIVATE tokforge_opencl_loader)
+else ()
+    target_link_libraries(${TARGET_NAME} PRIVATE ${OpenCL_LIBRARIES})
+endif ()
 target_include_directories(${TARGET_NAME} PRIVATE ${OpenCL_INCLUDE_DIRS})
 
 if (GGML_OPENCL_PROFILING)

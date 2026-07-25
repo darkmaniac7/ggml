@@ -30,6 +30,77 @@
 #include <mutex>
 #include <regex>
 
+// ── TokForge #812 iter2 (Play vitals 65a03b1f) ────────────────────────────────
+// The out-of-process sd.cpp imagegen helper statically links THIS ggml-opencl.
+// On Adreno a long UNet step saturates the GPU queue and starves the app's HWUI
+// GLES context (RenderThread wedges in eglSwapBuffers fence waits = the
+// "Input dispatching timed out" ANR family, cluster 65a03b1f). Two levers, both
+// no-op on platforms lacking the relevant extension:
+//   (a) PRIORITY HINT  GGML_OPENCL_PRIORITY_HINT = low|normal|high|off
+//       DEFAULT low - this binary is a BACKGROUND workload by definition, so the
+//       app render loop must win. Applied via cl_qcom_priority_hint (Adreno
+//       context property) AND cl_khr_priority_hints (portable queue property);
+//       each is guarded and fail-open (a driver without the extension silently
+//       falls back to the stock context/queue). "off"/"none"/"stock" = no hint.
+//   (b) SUBMIT PACING  GGML_CL_SUBMIT_MAX_NODES = N (clFlush every N nodes) and
+//       GGML_CL_SUBMIT_GAP_US = us (additionally clFinish-drain + usleep per
+//       window; window defaults to 100 nodes when only the gap is set).
+//       DEFAULT off (all unset = stock fire-and-forget enqueue).
+#include <unistd.h>
+#include <atomic>
+#include <cstdlib>
+#ifndef CL_CONTEXT_PRIORITY_HINT_QCOM
+#define CL_CONTEXT_PRIORITY_HINT_QCOM 0x40C9
+#define CL_PRIORITY_HINT_HIGH_QCOM    0x40CA
+#define CL_PRIORITY_HINT_NORMAL_QCOM  0x40CB
+#define CL_PRIORITY_HINT_LOW_QCOM     0x40CC
+#endif
+#ifndef CL_QUEUE_PRIORITY_KHR
+#define CL_QUEUE_PRIORITY_KHR      0x1096
+#define CL_QUEUE_PRIORITY_HIGH_KHR (1 << 0)
+#define CL_QUEUE_PRIORITY_MED_KHR  (1 << 1)
+#define CL_QUEUE_PRIORITY_LOW_KHR  (1 << 2)
+#endif
+enum tokforge_cl_priority {
+    TOKFORGE_CL_PRIO_NONE = 0,
+    TOKFORGE_CL_PRIO_LOW,
+    TOKFORGE_CL_PRIO_NORMAL,
+    TOKFORGE_CL_PRIO_HIGH,
+};
+static tokforge_cl_priority tokforge_cl_priority_level() {
+    const char * v = getenv("GGML_OPENCL_PRIORITY_HINT");
+    if (v == NULL)                 return TOKFORGE_CL_PRIO_LOW;    // #812: default ON (low) for the helper
+    if (strcmp(v, "low")    == 0)  return TOKFORGE_CL_PRIO_LOW;
+    if (strcmp(v, "normal") == 0)  return TOKFORGE_CL_PRIO_NORMAL;
+    if (strcmp(v, "high")   == 0)  return TOKFORGE_CL_PRIO_HIGH;
+    return TOKFORGE_CL_PRIO_NONE;                                  // off/none/stock/unknown = stock
+}
+static constexpr int32_t TOKFORGE_CL_SUBMIT_GAP_US_MAX = 100000;
+static void tokforge_cl_submit_pacing(int32_t * max_nodes, int32_t * gap_us) {
+    static std::atomic<int32_t> cached_max_nodes{-1};
+    static std::atomic<int32_t> cached_gap_us{-1};
+    if (cached_max_nodes.load(std::memory_order_relaxed) < 0) {
+        int32_t nodes = 0;
+        int32_t gap   = 0;
+        if (const char * v = getenv("GGML_CL_SUBMIT_MAX_NODES")) {
+            nodes = atoi(v);
+            if (nodes < 0) nodes = 0;
+        }
+        if (const char * v = getenv("GGML_CL_SUBMIT_GAP_US")) {
+            gap = atoi(v);
+            if (gap < 0) gap = 0;
+            if (gap > TOKFORGE_CL_SUBMIT_GAP_US_MAX) gap = TOKFORGE_CL_SUBMIT_GAP_US_MAX;
+        }
+        if (gap > 0 && nodes == 0) nodes = 100;
+        int32_t expected = -1;
+        cached_gap_us.compare_exchange_strong(expected, gap);
+        expected = -1;
+        cached_max_nodes.compare_exchange_strong(expected, nodes);
+    }
+    *max_nodes = cached_max_nodes.load(std::memory_order_relaxed);
+    *gap_us    = cached_gap_us.load(std::memory_order_relaxed);
+}
+
 #undef MIN
 #undef MAX
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -3413,11 +3484,38 @@ static std::vector<ggml_backend_device> ggml_opencl_probe_devices(ggml_backend_r
     }
 
     cl_int                err;
-    cl_context            shared_context;
+    cl_context            shared_context = NULL;
     cl_context_properties properties[] = { (intptr_t) CL_CONTEXT_PLATFORM, (intptr_t) default_device->platform->id, 0 };
 
-    CL_CHECK(
-        (shared_context = clCreateContext(properties, device_ids.size(), device_ids.data(), NULL, NULL, &err), err));
+    // TokForge #812 iter2: optional Adreno context priority hint (default low).
+    // A LOW hint asks KGSL to schedule this context below the app/compositor GLES
+    // contexts so HWUI stops starving during long UNet bursts. Fail-open: a driver
+    // that rejects the property (non-Adreno, e.g. Mali) falls back to the stock
+    // context and the portable queue hint below (if supported) still applies.
+    {
+        const tokforge_cl_priority prio = tokforge_cl_priority_level();
+        if (prio != TOKFORGE_CL_PRIO_NONE) {
+            const cl_context_properties qcom_hint =
+                prio == TOKFORGE_CL_PRIO_HIGH   ? CL_PRIORITY_HINT_HIGH_QCOM :
+                prio == TOKFORGE_CL_PRIO_NORMAL ? CL_PRIORITY_HINT_NORMAL_QCOM :
+                                                  CL_PRIORITY_HINT_LOW_QCOM;
+            cl_context_properties prio_properties[] = {
+                (intptr_t) CL_CONTEXT_PLATFORM, (intptr_t) default_device->platform->id,
+                CL_CONTEXT_PRIORITY_HINT_QCOM, qcom_hint, 0 };
+            cl_int perr = CL_SUCCESS;
+            shared_context = clCreateContext(prio_properties, device_ids.size(), device_ids.data(), NULL, NULL, &perr);
+            if (perr == CL_SUCCESS && shared_context != NULL) {
+                GGML_LOG_INFO("ggml_opencl: context priority hint applied (cl_qcom_priority_hint, level=%d)\n", (int) prio);
+            } else {
+                GGML_LOG_INFO("ggml_opencl: context priority hint unsupported (err %d); using stock context\n", perr);
+                shared_context = NULL;
+            }
+        }
+    }
+    if (shared_context == NULL) {
+        CL_CHECK(
+            (shared_context = clCreateContext(properties, device_ids.size(), device_ids.data(), NULL, NULL, &err), err));
+    }
 
     for (auto dev = candidate_devices, dev_end = candidate_devices + n_candidate_devices; dev != dev_end; dev++) {
         GGML_LOG_INFO("\nggml_opencl: device: '%s (%s)'\n", dev->name, dev->version);
@@ -3663,7 +3761,38 @@ static ggml_backend_opencl_context * ggml_cl2_init(ggml_backend_dev_t dev) {
 #ifdef GGML_OPENCL_PROFILING
     command_queue_props |= CL_QUEUE_PROFILING_ENABLE;
 #endif
-    CL_CHECK((backend_ctx->queue = clCreateCommandQueue(context, device, command_queue_props, &err), err));
+    // TokForge #812 iter2: optional portable queue priority (cl_khr_priority_hints,
+    // default low) - a broader companion to the Adreno-only context hint above
+    // (Mali/others expose priority via the queue property, not the QCOM context
+    // property). Fail-open to the stock clCreateCommandQueue when the runtime or
+    // driver lacks clCreateCommandQueueWithProperties / the priority extension.
+    backend_ctx->queue = NULL;
+    {
+        const tokforge_cl_priority prio = tokforge_cl_priority_level();
+        if (prio != TOKFORGE_CL_PRIO_NONE) {
+            const cl_queue_properties qprio =
+                prio == TOKFORGE_CL_PRIO_HIGH   ? CL_QUEUE_PRIORITY_HIGH_KHR :
+                prio == TOKFORGE_CL_PRIO_NORMAL ? CL_QUEUE_PRIORITY_MED_KHR :
+                                                  CL_QUEUE_PRIORITY_LOW_KHR;
+            cl_queue_properties qprops[] = {
+                CL_QUEUE_PRIORITY_KHR, qprio,
+#ifdef GGML_OPENCL_PROFILING
+                CL_QUEUE_PROPERTIES, (cl_queue_properties) CL_QUEUE_PROFILING_ENABLE,
+#endif
+                0 };
+            cl_int qerr = CL_SUCCESS;
+            backend_ctx->queue = clCreateCommandQueueWithProperties(context, device, qprops, &qerr);
+            if (qerr == CL_SUCCESS && backend_ctx->queue != NULL) {
+                GGML_LOG_INFO("ggml_opencl: command-queue priority hint applied (cl_khr_priority_hints, level=%d)\n", (int) prio);
+            } else {
+                GGML_LOG_INFO("ggml_opencl: command-queue priority hint unsupported (err %d); using stock queue\n", qerr);
+                backend_ctx->queue = NULL;
+            }
+        }
+    }
+    if (backend_ctx->queue == NULL) {
+        CL_CHECK((backend_ctx->queue = clCreateCommandQueue(context, device, command_queue_props, &err), err));
+    }
 
     // Load kernels
     load_cl_kernels(backend_ctx.get(), opencl_c_version);
@@ -4426,8 +4555,51 @@ static void ggml_opencl_op_rms_norm_fused(ggml_backend_t backend, ggml_tensor * 
 static void ggml_opencl_op_norm_fused(ggml_backend_t backend, ggml_tensor * norm_tensor, ggml_tensor * mul_tensor, ggml_tensor * add_tensor);
 static void ggml_opencl_op_group_norm_fused(ggml_backend_t backend, ggml_tensor * gn_tensor, ggml_tensor * mul_tensor, ggml_tensor * add_tensor);
 
+static bool ggml_opencl_mul_mat_type_supported(enum ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_F32:
+        case GGML_TYPE_F16:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_MXFP4:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
+
+    // TokForge #812 iter2: optional bounded enqueue window. Stock behavior
+    // enqueues the WHOLE cgraph (a diffusion UNet step is hundreds of kernels)
+    // with no flush or host sync until an output readback, which on Adreno
+    // starves the app's HWUI GLES context. Unset = stock (no flush pacing).
+    int32_t pacing_max_nodes = 0;
+    int32_t pacing_gap_us    = 0;
+    tokforge_cl_submit_pacing(&pacing_max_nodes, &pacing_gap_us);
+    int32_t nodes_since_flush = 0;
+    // Called after every enqueued compute node (a fused group counts as one).
+    auto pace_enqueue_window = [&]() {
+        if (pacing_max_nodes <= 0) {
+            return;
+        }
+        if (++nodes_since_flush < pacing_max_nodes) {
+            return;
+        }
+        nodes_since_flush = 0;
+        clFlush(backend_ctx->queue);
+        if (pacing_gap_us > 0) {
+            clFinish(backend_ctx->queue);
+            usleep((useconds_t) pacing_gap_us);
+        }
+    };
 
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
@@ -4448,24 +4620,28 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
         if (!backend_ctx->disable_fusion && ggml_opencl_can_fuse(cgraph, i, { GGML_OP_NORM, GGML_OP_MUL, GGML_OP_ADD })) {
             ggml_opencl_op_norm_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2]);
             i += 2;
+            pace_enqueue_window();
             continue;
         }
         if (!backend_ctx->disable_fusion && ggml_opencl_can_fuse(cgraph, i, { GGML_OP_GROUP_NORM, GGML_OP_MUL, GGML_OP_ADD })) {
             ggml_opencl_op_group_norm_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2]);
             i += 2;
+            pace_enqueue_window();
             continue;
         }
         if (!backend_ctx->disable_fusion && ggml_opencl_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL })) {
             ggml_opencl_op_rms_norm_fused(backend, node, cgraph->nodes[i+1]);
             i++;
+            pace_enqueue_window();
             continue;
         }
 
         bool ok = ggml_cl_compute_forward(backend, node);
         if (!ok) {
             GGML_LOG_ERROR("%s: error: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
+            return GGML_STATUS_FAILED;
         }
-        GGML_ASSERT(ok);
+        pace_enqueue_window();
     }
 
     return GGML_STATUS_SUCCESS;
@@ -4492,12 +4668,19 @@ inline bool use_adreno_moe_kernels(const ggml_backend_opencl_context *backend_ct
 }
 
 inline bool enable_adreno_trans_weight(const ggml_backend_opencl_context *backend_ctx, const ggml_tensor *tensor) {
+    if (getenv("GGML_OPENCL_ADRENO_DISABLE_TRANS_WEIGHT") != nullptr) {
+        return false;
+    }
 
     bool adreno_kernel = use_adreno_kernels(backend_ctx, tensor);
 
     size_t elem_num = tensor->ne[0] * tensor->ne[1] * tensor->ne[2] * tensor->ne[3];
 
     return ((elem_num < 128 * 1024 * 1024) && adreno_kernel);  // max element num: 2**27
+}
+
+inline bool enable_opencl_local_memory_gemm() {
+    return getenv("GGML_OPENCL_DISABLE_LOCAL_MEMORY_GEMM") == nullptr;
 }
 
 static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
@@ -4673,11 +4856,15 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
         case GGML_OP_GROUP_NORM:
             return ggml_is_contiguous(op->src[0]);
         case GGML_OP_MUL_MAT:
+            if (!ggml_opencl_mul_mat_type_supported(op->src[0]->type)) {
+                return false;
+            }
             if (op->src[0]->type == GGML_TYPE_F16) {
                 return true;
             } else if (op->src[0]->type == GGML_TYPE_F32) {
                 return op->src[1]->type == GGML_TYPE_F32;
             } else if (op->src[0]->type == GGML_TYPE_Q4_0  || op->src[0]->type == GGML_TYPE_Q4_1 ||
+                       op->src[0]->type == GGML_TYPE_Q2_K  ||
                        op->src[0]->type == GGML_TYPE_MXFP4 ||
                        op->src[0]->type == GGML_TYPE_IQ4_NL ||
                        op->src[0]->type == GGML_TYPE_Q4_K  ||
@@ -7499,7 +7686,7 @@ static bool ggml_cl_can_mul_mat(const struct ggml_tensor * src0, const struct gg
     const int64_t ne1 = dst->ne[1];
 
     // TODO: find the optimal values for these
-    return (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || ggml_is_quantized(src0->type)) &&
+    return ggml_opencl_mul_mat_type_supported(src0->type) &&
             src1->type == GGML_TYPE_F32 &&
              dst->type == GGML_TYPE_F32 &&
             (ne0 >= 32 && ne1 >= 32 && ne10 >= 32);
@@ -12345,7 +12532,8 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
 
     // GEMM using local memory
     // Current BK = 16, so ne00 % 16 == 0
-    if (src1t == GGML_TYPE_F32 &&
+    if (enable_opencl_local_memory_gemm() &&
+        src1t == GGML_TYPE_F32 &&
         ne00 % 16 == 0 &&
         ne11 > 1) {
         switch(src0t) {
@@ -16279,7 +16467,16 @@ bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor * tensor
             ggml_cl_timestep_embedding(backend, tensor->src[0], tensor);
             return true;
         case GGML_OP_MUL_MAT:
-            if (!any_on_device && !ggml_cl_can_mul_mat(tensor->src[0], tensor->src[1], tensor)) {
+            if (!ggml_opencl_mul_mat_type_supported(tensor->src[0]->type) ||
+                    (!any_on_device && !ggml_cl_can_mul_mat(tensor->src[0], tensor->src[1], tensor))) {
+                GGML_LOG_ERROR("ggml_opencl: unsupported MUL_MAT '%s': src0=%s src1=%s dst=%s ne0=%" PRId64 " ne1=%" PRId64 " ne10=%" PRId64 "\n",
+                    tensor->name,
+                    ggml_type_name(tensor->src[0]->type),
+                    ggml_type_name(tensor->src[1]->type),
+                    ggml_type_name(tensor->type),
+                    tensor->ne[0],
+                    tensor->ne[1],
+                    tensor->src[1]->ne[0]);
                 return false;
             }
             func = ggml_cl_mul_mat;

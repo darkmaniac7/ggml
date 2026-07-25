@@ -1515,15 +1515,15 @@ void ggml_vec_dot_tq2_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
     const uint8x16_t m3 = vdupq_n_u8(3);
 
     for (int i = 0; i < nb; ++i) {
+        for (size_t j = 0; j < sizeof(x->qs); j += 32) {
 #if defined(__ARM_FEATURE_DOTPROD)
-        int32x4_t sumi0 = vdupq_n_s32(0);
-        int32x4_t sumi1 = vdupq_n_s32(0);
+            int32x4_t sumi0 = vdupq_n_s32(0);
+            int32x4_t sumi1 = vdupq_n_s32(0);
 #else
-        int16x8_t sumi0 = vdupq_n_s16(0);
-        int16x8_t sumi1 = vdupq_n_s16(0);
+            int16x8_t sumi0 = vdupq_n_s16(0);
+            int16x8_t sumi1 = vdupq_n_s16(0);
 #endif
 
-        for (size_t j = 0; j < sizeof(x->qs); j += 32) {
             uint8x16_t qx0 = vld1q_u8(x[i].qs + j);
             uint8x16_t qx1 = vld1q_u8(x[i].qs + j + 16);
             uint8x16_t qx2 = vshrq_n_u8(qx0, 2);
@@ -1578,24 +1578,22 @@ void ggml_vec_dot_tq2_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
             sumi0 = vmlal_s8(sumi0, vget_low_s8(sqx7), vget_low_s8(qy7));
             sumi1 = vmlal_s8(sumi1, vget_high_s8(sqx7), vget_high_s8(qy7));
 #endif
-        }
 
-        const int16x8_t ysum0 = vld1q_s16(y[i].bsums);
-        const int16x8_t ysum1 = vld1q_s16(y[i].bsums + 8);
-
-        const float d = GGML_CPU_FP16_TO_FP32(x[i].d) * y[i].d;
+            const int16x8_t ysum = vld1q_s16(y[i].bsums + (j >= 32 ? 8 : 0));
+            const float d = GGML_CPU_FP16_TO_FP32(x[i].d[j >= 32]) * y[i].d;
 
 #if defined(__ARM_FEATURE_DOTPROD)
-        sumi0 = vaddq_s32(sumi0, sumi1);
-        sumi0 = vsubq_s32(sumi0, vpaddlq_s16(vaddq_s16(ysum0, ysum1)));
+            sumi0 = vaddq_s32(sumi0, sumi1);
+            sumi0 = vsubq_s32(sumi0, vpaddlq_s16(ysum));
 
-        sumf += d * (float) vaddvq_s32(sumi0);
+            sumf += d * (float) vaddvq_s32(sumi0);
 #else
-        sumi0 = vaddq_s16(sumi0, sumi1);
-        sumi0 = vsubq_s16(sumi0, vaddq_s16(ysum0, ysum1));
+            sumi0 = vaddq_s16(sumi0, sumi1);
+            sumi0 = vsubq_s16(sumi0, ysum);
 
-        sumf += d * (float) vaddlvq_s16(sumi0);
+            sumf += d * (float) vaddlvq_s16(sumi0);
 #endif
+        }
     }
 
     *s = sumf;
@@ -4242,4 +4240,3 @@ void ggml_vec_dot_iq4_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
     ggml_vec_dot_iq4_xs_q8_K_generic(n, s, bs, vx, bx, vy, by, nrc);
 #endif
 }
-
